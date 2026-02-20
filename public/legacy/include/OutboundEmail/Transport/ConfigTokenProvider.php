@@ -23,7 +23,7 @@ class ConfigTokenProvider implements TokenProviderInterface
 
         $connectionId = trim((string)($config->oauthConnectionId ?? ''));
         if ($connectionId !== '') {
-            $token = $this->extractTokenFromOAuthConnection($connectionId);
+            $token = $this->getTokenFromOAuthConnection($connectionId);
             if ($token !== '') {
                 return $token;
             }
@@ -33,28 +33,99 @@ class ConfigTokenProvider implements TokenProviderInterface
     }
 
     /**
-     * PR1 scope: best-effort read from existing OAuth connection.
-     * Refresh/rotation logic is intentionally deferred to PR2.
+     * PR2 scope: use existing External OAuth Connection and refresh
+     * delegated tokens when expired.
      */
-    private function extractTokenFromOAuthConnection(string $connectionId): string
+    protected function getTokenFromOAuthConnection(string $connectionId): string
     {
         try {
-            if (!class_exists('BeanFactory')) {
-                require_once 'data/BeanFactory.php';
-            }
-            /** @var object|null $connection */
-            $connection = BeanFactory::getBean('ExternalOAuthConnection', $connectionId);
+            $connection = $this->loadOAuthConnection($connectionId);
             if (empty($connection)) {
+                $this->log('warn', 'ConfigTokenProvider: OAuth connection not found: ' . $connectionId);
                 return '';
             }
 
-            $raw = trim((string)($connection->access_token ?? ''));
-            return $this->extractAccessToken($raw);
+            $service = $this->createOAuthAuthorizationService();
+            if ($service !== null) {
+                $this->refreshConnectionIfNeeded($service, $connection);
+            }
+
+            $rawAccess = trim((string)($connection->access_token ?? ''));
+            $token = $this->extractAccessToken($rawAccess);
+            if ($token !== '') {
+                return $token;
+            }
+
+            // Fallback only. Some providers return opaque payload wrappers.
+            $rawRefresh = trim((string)($connection->refresh_token ?? ''));
+            return $this->extractAccessToken($rawRefresh);
         } catch (\Throwable $e) {
-            $GLOBALS['log']->warn('ConfigTokenProvider: failed to read OAuth access token: ' . $e->getMessage());
+            $this->log('warn', 'ConfigTokenProvider: failed to resolve OAuth access token: ' . $e->getMessage());
         }
 
         return '';
+    }
+
+    protected function loadOAuthConnection(string $connectionId): ?object
+    {
+        if (!class_exists('BeanFactory')) {
+            require_once 'data/BeanFactory.php';
+        }
+
+        /** @var object|null $connection */
+        $connection = BeanFactory::getBean('ExternalOAuthConnection', $connectionId);
+
+        return $connection;
+    }
+
+    protected function createOAuthAuthorizationService(): ?object
+    {
+        if (!class_exists('OAuthAuthorizationService')) {
+            require_once 'modules/ExternalOAuthConnection/services/OAuthAuthorizationService.php';
+        }
+
+        if (!class_exists('OAuthAuthorizationService')) {
+            return null;
+        }
+
+        return new OAuthAuthorizationService();
+    }
+
+    /**
+     * @param object $service
+     * @param object $connection
+     */
+    protected function refreshConnectionIfNeeded(object $service, object $connection): void
+    {
+        $hasExpired = ['expired' => false, 'refreshToken' => false];
+        if (method_exists($service, 'hasConnectionTokenExpired')) {
+            $feedback = $service->hasConnectionTokenExpired($connection);
+            if (is_array($feedback)) {
+                $hasExpired = array_merge($hasExpired, $feedback);
+            }
+        }
+
+        $isExpired = !empty($hasExpired['expired']);
+        $canRefresh = !empty($hasExpired['refreshToken']);
+
+        // Missing expiry metadata but token exists: do not force refresh.
+        if (!$isExpired) {
+            return;
+        }
+
+        if (!$canRefresh || !method_exists($service, 'refreshConnectionToken')) {
+            $this->log('warn', 'ConfigTokenProvider: token expired and no refresh path available');
+            return;
+        }
+
+        $refreshResult = $service->refreshConnectionToken($connection);
+        if (!is_array($refreshResult) || empty($refreshResult['success'])) {
+            $message = is_array($refreshResult) ? (string)($refreshResult['message'] ?? 'unknown refresh failure') : 'unknown refresh failure';
+            $this->log('warn', 'ConfigTokenProvider: token refresh failed: ' . $message);
+            return;
+        }
+
+        $this->log('debug', 'ConfigTokenProvider: token refresh succeeded');
     }
 
     private function getFirstConfigValue(array $keys, $default = null)
@@ -141,5 +212,19 @@ class ConfigTokenProvider implements TokenProviderInterface
         }
 
         return trim($decoded);
+    }
+
+    protected function log(string $level, string $message): void
+    {
+        if (!isset($GLOBALS['log']) || !is_object($GLOBALS['log'])) {
+            return;
+        }
+
+        $level = strtolower(trim($level));
+        if (!method_exists($GLOBALS['log'], $level)) {
+            $level = 'debug';
+        }
+
+        $GLOBALS['log']->{$level}($message);
     }
 }
